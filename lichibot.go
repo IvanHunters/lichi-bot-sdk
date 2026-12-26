@@ -57,6 +57,12 @@ type Message struct {
 	// Checklist is non-nil when the message is a shared checklist (a to-do list)
 	// instead of plain text.
 	Checklist *Checklist `json:"checklist,omitempty"`
+	// ThreadRoot is the message id of the thread this message belongs to, set when
+	// the user wrote inside a reply thread (or replied to a message). Echo it back
+	// as the threadRoot argument of a Send*InThread method to answer in the same
+	// thread without adding a reply bubble to the main chat. Empty for a top-level
+	// message.
+	ThreadRoot string `json:"thread_root,omitempty"`
 }
 
 // Media is one attachment on an incoming message. Use the kind helpers to branch.
@@ -214,6 +220,19 @@ func (c *Client) SendMessage(ctx context.Context, chatID, text string) error {
 	return c.call(ctx, "sendMessage", map[string]any{"chat_id": chatID, "text": text}, nil)
 }
 
+// SendMessageInThread posts text straight into the reply thread headed by
+// threadRoot: the message joins that thread but is NOT shown as a reply bubble in
+// the main chat and stays quiet in the chat list. Use the ThreadRoot of an
+// incoming message to answer in its thread. threadRoot must be non-empty.
+func (c *Client) SendMessageInThread(ctx context.Context, chatID, text, threadRoot string) error {
+	return c.call(ctx, "sendMessage", map[string]any{"chat_id": chatID, "text": text, "thread_root": threadRoot}, nil)
+}
+
+// SendMessageInThreadMarkup is SendMessageInThread with an inline keyboard.
+func (c *Client) SendMessageInThreadMarkup(ctx context.Context, chatID, text, threadRoot string, kb *InlineKeyboard) error {
+	return c.call(ctx, "sendMessage", map[string]any{"chat_id": chatID, "text": text, "thread_root": threadRoot, "reply_markup": kb}, nil)
+}
+
 // SetCommands sets the bot's command list.
 func (c *Client) SetCommands(ctx context.Context, cmds []map[string]string) error {
 	return c.call(ctx, "setMyCommands", map[string]any{"commands": cmds}, nil)
@@ -271,6 +290,26 @@ func (c *Client) SendVideo(ctx context.Context, chatID, filename, contentType st
 func (c *Client) SendVoice(ctx context.Context, chatID, filename, contentType string, data []byte, caption string, durationMs int) error {
 	return c.sendMedia(ctx, "sendVoice", chatID, filename, contentType, data, caption,
 		map[string]string{"duration": strconv.Itoa(durationMs)})
+}
+
+// SendPhotoInThread uploads an image straight into the reply thread headed by
+// threadRoot (quiet in the main chat; shown inside the thread). threadRoot must
+// be non-empty.
+func (c *Client) SendPhotoInThread(ctx context.Context, chatID, filename, contentType string, data []byte, caption, threadRoot string) error {
+	return c.sendMedia(ctx, "sendPhoto", chatID, filename, contentType, data, caption,
+		map[string]string{"thread_root": threadRoot})
+}
+
+// SendVideoInThread uploads a video straight into the thread headed by threadRoot.
+func (c *Client) SendVideoInThread(ctx context.Context, chatID, filename, contentType string, data []byte, caption, threadRoot string) error {
+	return c.sendMedia(ctx, "sendVideo", chatID, filename, contentType, data, caption,
+		map[string]string{"thread_root": threadRoot})
+}
+
+// SendDocumentInThread uploads a file straight into the thread headed by threadRoot.
+func (c *Client) SendDocumentInThread(ctx context.Context, chatID, filename, contentType string, data []byte, caption, threadRoot string) error {
+	return c.sendMedia(ctx, "sendDocument", chatID, filename, contentType, data, caption,
+		map[string]string{"thread_root": threadRoot})
 }
 
 // CallUser places a voice call to chatID that plays the given audio clip once
@@ -363,6 +402,17 @@ type MediaUpload struct {
 // SendMediaGroup sends several files as one album message with an optional
 // caption (max 10 files — extras are ignored by the server).
 func (c *Client) SendMediaGroup(ctx context.Context, chatID, caption string, files []MediaUpload) error {
+	return c.sendMediaGroup(ctx, chatID, caption, "", files)
+}
+
+// SendMediaGroupInThread sends an album straight into the reply thread headed by
+// threadRoot (quiet in the main chat; shown inside the thread). threadRoot must
+// be non-empty.
+func (c *Client) SendMediaGroupInThread(ctx context.Context, chatID, caption, threadRoot string, files []MediaUpload) error {
+	return c.sendMediaGroup(ctx, chatID, caption, threadRoot, files)
+}
+
+func (c *Client) sendMediaGroup(ctx context.Context, chatID, caption, threadRoot string, files []MediaUpload) error {
 	var buf bytes.Buffer
 	mw := multipart.NewWriter(&buf)
 	if err := mw.WriteField("chat_id", chatID); err != nil {
@@ -370,6 +420,11 @@ func (c *Client) SendMediaGroup(ctx context.Context, chatID, caption string, fil
 	}
 	if caption != "" {
 		if err := mw.WriteField("caption", caption); err != nil {
+			return err
+		}
+	}
+	if threadRoot != "" {
+		if err := mw.WriteField("thread_root", threadRoot); err != nil {
 			return err
 		}
 	}
