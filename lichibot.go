@@ -24,7 +24,9 @@ import (
 	"net/textproto"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // Client talks to one bot's API endpoint.
@@ -255,6 +257,236 @@ func (c *Client) EditMessageText(ctx context.Context, chatID, messageID, text st
 // EditMessageReplyMarkup replaces a message's inline keyboard (kb nil clears it).
 func (c *Client) EditMessageReplyMarkup(ctx context.Context, chatID, messageID string, kb *InlineKeyboard) error {
 	return c.call(ctx, "editMessageReplyMarkup", map[string]any{"chat_id": chatID, "message_id": messageID, "reply_markup": kb}, nil)
+}
+
+// sendResult captures the created message id so a stream can rewrite it.
+type sendResult struct {
+	MessageID string `json:"message_id"`
+}
+
+// sendReturningID sends text (optionally straight into a thread) and returns the
+// new message id, so a MessageStream can edit it in place.
+func (c *Client) sendReturningID(ctx context.Context, chatID, text, threadRoot string) (string, error) {
+	req := map[string]any{"chat_id": chatID, "text": text}
+	if threadRoot != "" {
+		req["thread_root"] = threadRoot
+	}
+	var res sendResult
+	if err := c.call(ctx, "sendMessage", req, &res); err != nil {
+		return "", err
+	}
+	return res.MessageID, nil
+}
+
+// Stream tuning. A message is rewritten in place at most once per
+// StreamEditInterval while chunks arrive, and sealed into a NEW message once it
+// reaches StreamSegmentBytes (just under the server's bot text cap), so a long
+// reply flows across however many messages it needs.
+const (
+	StreamEditInterval = 450 * time.Millisecond
+	StreamSegmentBytes = 30000
+)
+
+// MessageStream builds a bot message progressively: the bot writes chunks as it
+// produces them (a token at a time from an LLM, lines of a log) and the SDK keeps
+// the on-screen message in sync, throttling edits so one answer is a single
+// growing bubble instead of a burst of messages. When a segment reaches the text
+// cap the stream seals it and continues in a new message. Create one with
+// Client.SendMessageStream / SendMessageStreamInThread, write with Write, and
+// always Close when done. A MessageStream is NOT safe for concurrent use; drive
+// it from one goroutine.
+type MessageStream struct {
+	c          *Client
+	chatID     string
+	threadRoot string
+	segBytes   int
+	interval   time.Duration
+
+	mu       sync.Mutex
+	curMsgID string
+	curText  []byte // text of the current (unsealed) message segment
+	dirty    bool   // curText changed since the last commit
+	lastEdit time.Time
+	closed   bool
+}
+
+// SendMessageStream starts a streaming message to chatID. Nothing is sent until
+// the first non-empty Write.
+func (c *Client) SendMessageStream(chatID string) *MessageStream {
+	return c.newStream(chatID, "")
+}
+
+// SendMessageStreamInThread starts a streaming message straight into the reply
+// thread headed by threadRoot (quiet in the chat list, shown inside the thread).
+func (c *Client) SendMessageStreamInThread(chatID, threadRoot string) *MessageStream {
+	return c.newStream(chatID, threadRoot)
+}
+
+func (c *Client) newStream(chatID, threadRoot string) *MessageStream {
+	return &MessageStream{
+		c: c, chatID: chatID, threadRoot: threadRoot,
+		segBytes: StreamSegmentBytes, interval: StreamEditInterval,
+	}
+}
+
+// Write appends text to the stream. The on-screen message is created on the first
+// non-empty Write and updated (throttled) as more text arrives; a segment that
+// reaches the text cap is sealed and the stream continues in a new message. Write
+// after Close returns an error.
+//
+// On a non-nil error the chunk may be only partially sent (a sealed segment can
+// commit while the remainder fails), so the stream is left in an undefined state:
+// callers must stop writing and Close it rather than retrying the same chunk.
+func (s *MessageStream) Write(ctx context.Context, chunk string) error {
+	if chunk == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return fmt.Errorf("lichibot: write to a closed stream")
+	}
+	b := []byte(chunk)
+	for len(s.curText)+len(b) > s.segBytes {
+		space := s.segBytes - len(s.curText)
+		cut := splitPoint(b, space)
+		if cut == 0 {
+			// splitPoint found no rune boundary at or before `space`. If text is
+			// already buffered, seal it: the next iteration gets a full segment of
+			// room and makes progress. If nothing is buffered, there is nothing to
+			// seal, so force a hard byte cut instead. This happens only for input
+			// with no rune boundary in the whole window (a run of invalid-UTF-8
+			// continuation bytes); without the forced cut the loop would spin
+			// forever holding s.mu. space == segBytes here (curText is empty) and
+			// 0 < space < len(b), so the cut is in range and advances b.
+			if len(s.curText) > 0 {
+				if err := s.commitLocked(ctx, true); err != nil {
+					return err
+				}
+				s.curMsgID = ""
+				s.curText = s.curText[:0]
+				continue
+			}
+			cut = space
+		}
+		s.curText = append(s.curText, b[:cut]...)
+		if err := s.commitLocked(ctx, true); err != nil { // seal the full segment
+			return err
+		}
+		s.curMsgID = ""
+		s.curText = s.curText[:0]
+		b = b[cut:]
+	}
+	s.curText = append(s.curText, b...)
+	s.dirty = true
+	// Create the bubble immediately on first content so the reader sees it appear;
+	// throttle the subsequent in-place edits.
+	if s.curMsgID == "" {
+		return s.commitLocked(ctx, true)
+	}
+	if time.Since(s.lastEdit) >= s.interval {
+		return s.commitLocked(ctx, false)
+	}
+	return nil
+}
+
+// Flush pushes the current text to the server immediately, bypassing the edit
+// throttle.
+func (s *MessageStream) Flush(ctx context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil
+	}
+	return s.commitLocked(ctx, true)
+}
+
+// Close flushes any pending text and finalizes the stream. Closing a stream that
+// never received content sends nothing. After Close, Write returns an error.
+func (s *MessageStream) Close(ctx context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil
+	}
+	err := s.commitLocked(ctx, true)
+	s.closed = true
+	return err
+}
+
+// MessageID returns the id of the current (latest) message segment, or "" if no
+// content has been sent yet. After Close, use it to attach buttons via
+// EditMessageReplyMarkup.
+func (s *MessageStream) MessageID() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.curMsgID
+}
+
+// commitLocked creates the current segment's message (first time) or edits it to
+// curText. With force=false it edits only when the throttle interval has elapsed.
+// Caller holds s.mu.
+func (s *MessageStream) commitLocked(ctx context.Context, force bool) error {
+	if s.curMsgID != "" && !s.dirty {
+		return nil
+	}
+	if len(s.curText) == 0 {
+		return nil
+	}
+	if s.curMsgID == "" {
+		id, err := s.c.sendReturningID(ctx, s.chatID, string(s.curText), s.threadRoot)
+		if err != nil {
+			return err
+		}
+		s.curMsgID = id
+		s.dirty = false
+		s.lastEdit = time.Now()
+		return nil
+	}
+	if !force && time.Since(s.lastEdit) < s.interval {
+		return nil
+	}
+	if err := s.c.EditMessageText(ctx, s.chatID, s.curMsgID, string(s.curText), nil); err != nil {
+		return err
+	}
+	s.dirty = false
+	s.lastEdit = time.Now()
+	return nil
+}
+
+// splitPoint returns how many bytes of b to take so the cut lands on a rune
+// boundary at or before max, preferring the last newline or space in the final
+// stretch so a segment does not split mid-word. It returns 0 when max <= 0 and
+// also when no rune boundary exists at or before max (a window of >=max invalid
+// UTF-8 continuation bytes); callers must force progress in that case.
+func splitPoint(b []byte, max int) int {
+	if max <= 0 {
+		return 0
+	}
+	if max >= len(b) {
+		return len(b)
+	}
+	// Back max down to a rune boundary.
+	cut := max
+	for cut > 0 && !utf8.RuneStart(b[cut]) {
+		cut--
+	}
+	// Prefer a newline, then a space, within the last 400 bytes of the window.
+	lo := cut - 400
+	if lo < 0 {
+		lo = 0
+	}
+	for i := cut - 1; i >= lo; i-- {
+		if b[i] == '\n' {
+			return i + 1
+		}
+	}
+	for i := cut - 1; i >= lo; i-- {
+		if b[i] == ' ' {
+			return i + 1
+		}
+	}
+	return cut
 }
 
 // AnswerCallback answers a callback_query (from Update.CallbackQuery) with an
