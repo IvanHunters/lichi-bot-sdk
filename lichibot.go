@@ -257,6 +257,18 @@ func (c *Client) EditMessageReplyMarkup(ctx context.Context, chatID, messageID s
 	return c.call(ctx, "editMessageReplyMarkup", map[string]any{"chat_id": chatID, "message_id": messageID, "reply_markup": kb}, nil)
 }
 
+// SetMessageReaction sets (on=true) or clears (on=false) the bot's reaction
+// emoji on a message in chatID. One emoji per bot per message; setting a new
+// emoji replaces the previous one. emoji is ignored when on is false.
+func (c *Client) SetMessageReaction(ctx context.Context, chatID, messageID, emoji string, on bool) error {
+	return c.call(ctx, "setMessageReaction", map[string]any{
+		"chat_id":    chatID,
+		"message_id": messageID,
+		"emoji":      emoji,
+		"on":         on,
+	}, nil)
+}
+
 // AnswerCallback answers a callback_query (from Update.CallbackQuery) with an
 // optional toast; showAlert makes the client show a modal instead of a toast.
 func (c *Client) AnswerCallback(ctx context.Context, callbackQueryID, text string, showAlert bool) error {
